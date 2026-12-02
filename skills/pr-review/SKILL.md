@@ -38,8 +38,8 @@ This skill is agent-agnostic and supports two execution models depending on the 
 - **T3 Code Delegation Preference:** When T3 Code's `delegate_task` tool is available in the session, prefer `delegate_task` (`mode: "async"`) over native subagent tools (`invoke_subagent`, `Agent`, `spawn_agent`) so T3 tracks child runs and wakes the parent turn automatically.
 - **Same-Provider Policy:** Always dispatch every subagent and `delegate_task` using the **same provider as the current session** (when using `delegate_task`, omit `target` to inherit the session provider/model, or set `target.providerInstanceId` to `inheritedProviderInstanceId` from `orchestrator_capabilities`). Never switch to a different provider (e.g., Codex/OpenAI, Claude, OpenCode, or another provider instance) unless the user explicitly requests it.
 - **Pre-Flight & Branch Checkout:** Check out the PR branch directly into the working directory (do not use worktrees). Run fast/lightweight models **within the current session's provider** (or the inherited session model) for pre-flight eligibility checks, repo instruction discovery, and initial diff summary.
-- **Large Delta Validation Gate (>1,000 Lines):** Before subagents are dispatched, inspect the per-file line deltas (additions + deletions). Flag any file exceeding 1,000 lines of delta and prompt the user to decide whether to review or skip it. Pass the resulting exclusion list directly to all analytical review subagents.
-- **Parallel Multi-Perspective Review:** Dispatch parallel subagents across the analytical review lenses using standard/capable models **within the current session's provider** (preferring the inherited session model), explicitly instructing them on any excluded/skipped files confirmed by the user. Subagents inherit the workspace and inspect the checked-out repository directly without creating separate worktrees. Each subagent focuses deeply on its assigned dimension.
+- **Autonomous File Triage:** Before subagents are dispatched, classify all changed files using Step 5. Decide which files warrant review without asking the user to review or skip them. Pass the resulting exclusions and reasons to all analytical review subagents.
+- **Parallel Multi-Perspective Review:** Dispatch parallel subagents across the analytical review lenses using standard/capable models **within the current session's provider** (preferring the inherited session model), explicitly instructing them on the agent-selected exclusions. Subagents inherit the workspace and inspect the checked-out repository directly without creating separate worktrees. Each subagent focuses deeply on its assigned dimension.
 - **Parallel Independent Verification:** Dispatch parallel verification subagents to evaluate and confidence-score candidate issues before aggregating findings into inline comments.
 
 ```
@@ -53,9 +53,9 @@ This skill is agent-agnostic and supports two execution models depending on the 
                   └───────────────┬───────────────┘
                                   │
                   ┌───────────────┴───────────────┐
-                  │ Large Delta Validation        │
-                  │ (>1,000 lines delta per file) │
-                  │ Prompt user: Review or Skip?  │
+                  │ Autonomous File Triage        │
+                  │ (All files, any delta size)   │
+                  │ Agent decides review or skip │
                   └───────────────┬───────────────┘
                                   │ (Provide exclusions)
          ┌────────────────────────┼────────────────────────┐
@@ -82,27 +82,27 @@ This skill is agent-agnostic and supports two execution models depending on the 
 ### 2. Single-Agent Harness (Cursor, Single-Session CLI)
 - Check out the PR branch directly in the working directory (no worktrees).
 - Run pre-flight checks, repository guideline discovery, and diff extraction.
-- Validate per-file deltas (>1,000 lines) and prompt the user whether to review or skip before proceeding.
+- Classify all changed files and decide review scope using Step 5 without prompting the user.
 - Execute sequential analytical passes across each review lens in the current session (omitting skipped files).
 - Systematically evaluate confidence scoring for each candidate issue before assembling the inline comments and review submission.
 
 ---
 
-## Change Sizing & Internal Steering Discipline
+## Change Sizing & Review Scope
 
 Understanding change sizing is critical for directing review depth and budget:
 
 ```
 ~100 lines changed   → Good. Reviewable in one sitting.
 ~300 lines changed   → Acceptable if it's a single logical change.
-~1000 lines changed  → Large change. Flag to the user internally to steer review scope.
+~1000 lines changed  → Inspect file type and content to set review depth automatically.
 ```
 
 > [!IMPORTANT]
-> **Internal Steering Only — Never Complain to the Author About Change Size:**
-> Line delta thresholds and change sizing checks are strictly internal control gates to alert you (the user running the review) so you can steer the review scope and direct subagents. **Do NOT post review comments to GitHub telling the author that changes are too large, files have too much delta, or asking them to split the PR.**
+> **Agent Scope Decisions Only:**
+> Use change sizing to allocate review effort automatically. Never pause for review-or-skip confirmation. **Do NOT post review comments to GitHub telling the author that changes are too large, files have too much delta, or asking them to split the PR.**
 
-- **Large Delta Validation Gate (>1,000 Lines):** When any single file has a delta (additions + deletions) exceeding 1,000 lines, it often represents auto-generated output, schemas, lockfiles, data migrations, or massive refactorings. Always flag these files internally to the user before subagent dispatch to determine whether each file should be reviewed or skipped.
+- **Large Deltas (>1,000 Lines):** Treat additions + deletions above 1,000 as a cue for closer classification, not a confirmation gate or automatic exclusion. Review substantive source changes, schemas, and migrations regardless of size. Apply the same skip criteria to small files.
 - **Watch Total File Size:** Around 1000 *total* lines in a single file is an architectural signal. When reviewing additions to an already-large file, check whether new functionality should be factored into cohesive subcomponents or helpers rather than inflating an existing monolith.
 - **Change Descriptions:** Require a concise imperative first line ("Delete the FizzBuzz RPC", not "Deleting...") and an informative body explaining *what* and *why*, linking design docs, bug trackers, and benchmark results.
 
@@ -161,9 +161,11 @@ gh pr view <pr_number_or_url> --json baseRefOid,headRefOid,title,body
 - Inspect the checked-out files directly for surrounding context.
 - Note exact file paths and line numbers modified in the diff for mapping inline review comments.
 
-### 5. Large Delta Validation & Review Scope Confirmation (>1,000 Lines)
+### 5. Autonomous File Triage & Review Scope
 
-Before starting the review and spinning off analytical subagents, inspect the delta scale of each modified file in the pull request:
+Decide which changed files warrant review before dispatching analytical subagents. Do not ask the user whether to review or skip individual files, including files with more than 1,000 lines of delta.
+
+Inspect the changed-file inventory and per-file additions and deletions:
 
 ```bash
 # Option A: Query file additions and deletions via GitHub CLI
@@ -173,43 +175,11 @@ gh pr view <pr_number_or_url> --json files --jq '.files[] | {path: .path, additi
 git diff --numstat origin/<base_branch>...HEAD
 ```
 
-#### Validation Procedure:
-
-1. **Calculate Per-File Delta:**
-   For every modified file in the PR diff, compute:
-   $$\text{Line Delta} = \text{Additions} + \text{Deletions}$$
-
-2. **Flag Files Over Threshold (>1,000 Lines):**
-   Identify all files where $\text{Line Delta} > 1,000$. These large deltas frequently indicate generated code, bundled assets, vendor dependencies, snapshots, lockfiles, or sweeping mechanical renames.
-
-3. **Prompt the User for Review vs. Skip Decisions (Internal Only — Do Not Post to Author):**
-   - This alert is **strictly internal between the agent and you (the user)** to steer the review pipeline. **No comment, warning, or feedback regarding delta size is ever posted to the PR or PR author.**
-   - If one or more files exceed 1,000 lines of delta, **pause before spinning off subagents**.
-   - Present the flagged files with their exact additions, deletions, and total delta.
-   - Prompt the user directly whether each flagged file should be **reviewed** or **skipped**:
-     > **Large Delta Validation (Internal Review Steering):**
-     > The following file(s) exceed 1,000 lines of delta:
-     > - `src/generated/types.ts`: +1,420 / -180 (1,600 total delta)
-     > - `data/fixtures/mock-data.json`: +3,100 / -0 (3,100 total delta)
-     >
-     > Would you like me to review or skip each of these files?
-
-4. **Incorporate User Decisions into Subagent Instructions:**
-   - Compile all files designated as **skipped** into an explicit exclusion list (`SKIPPED_FILES`).
-   - When dispatching each analytical lens subagent, inject the exclusion instructions:
-     ```markdown
-     **Skipped Files Directive:**
-     The user has confirmed to SKIP the following large-delta files (>1,000 lines):
-     - `src/generated/types.ts`
-     - `data/fixtures/mock-data.json`
-
-     Do NOT inspect these files, do NOT review their diffs, and do NOT flag any issues or generate inline comments for them. Focus your review exclusively on the remaining changed files.
-
-     **Author-Facing Feedback Rule:**
-     Do NOT tell the PR author that files were skipped or that changes are too large. Delta thresholds are strictly internal for user steering.
-     ```
-   - For files confirmed for **review**, include them in the subagent review scope as normal.
-   - If no files exceed 1,000 lines of delta, continue automatically to Step 6 without interrupting the user.
+- **Skip low-value artifacts:** Exclude generated code, binary files, compiled or minified bundles, build output, vendored dependencies, and other files that do not benefit from line-by-line review. Confirm classification using repository attributes, generated headers, file format, or content rather than file size or path alone. AI-assisted source code is not a generated artifact for this purpose.
+- **Use judgment for other files:** Skip repetitive snapshot output, bulk data, lockfile churn, or purely mechanical changes when their source and intent can be checked elsewhere. Inspect relevant metadata or representative changes when needed to assess behavior, dependency resolution, or security. Do not exclude hand-written code, schemas, migrations, tests, configuration, or documentation solely because they are large or have a particular extension. When classification is uncertain, review the file.
+- **Review the source of skipped output:** Review changed generators, templates, manifests, build configuration, and consuming code where relevant. If the source is unavailable, state that limitation in the final response to the user.
+- **Record and propagate scope:** Keep an explicit `SKIPPED_FILES` list with a short reason per file. Give the same exclusions to analytical and verification subagents. Excluded files are outside line-by-line review and inline findings; any targeted metadata or consistency checks should be assigned explicitly.
+- **Continue automatically:** Briefly report exclusions to the user in the final response without requesting confirmation. Do not post file-size complaints or internal triage details to the PR author. Limit conclusions to the reviewed scope. If every file is excluded, report that outcome to the user without claiming a full code review or submitting an automatic clean approval.
 
 ### 6. Parallel Multi-Perspective Deep Review (The Analytical Lenses)
 
@@ -265,7 +235,7 @@ Analyze the pull request independently across these analytical lenses (via paral
 
 #### Lens 9 — Dependency Discipline & Lockfile Audit
 - **New Dependencies:** Ensure existing standard library or existing utilities cannot solve the problem. Verify license, bundle size impact, and maintenance health.
-- **Upgrades:** Review changelogs (not just version numbers). Ensure one dependency per change. Verify lockfile diff (`package-lock.json`, `pnpm-lock.yaml`, `Cargo.lock`, `go.sum`) is committed and not hand-edited.
+- **Upgrades:** Review changelogs (not just version numbers). Ensure one dependency per change. Check relevant lockfile metadata for consistency with manifest changes and signs of manual edits. Follow Step 5 for any deeper lockfile inspection.
 
 ---
 
@@ -311,7 +281,7 @@ Always discard candidate issues that fall into these categories:
 4. **Unmandated quality commentary:** General commentary (e.g., "could add more tests") unless explicitly mandated by project guidelines.
 5. **Explicitly suppressed rules:** Code containing explicit lint-ignore comments (e.g., `// nolint`, `# noqa`, `@ts-ignore`).
 6. **Intentional functional changes:** Modifications that are central to the PR's stated objective.
-7. **Change size / PR scope commentary:** Issues or comments complaining that a file or PR is too large, has too many lines of delta, or asking the author to split the PR. Change sizing and delta checks are strictly internal control gates for the user to steer review scope, never author-facing review feedback.
+7. **Change size / PR scope commentary:** Issues or comments complaining that a file or PR is too large, has too many lines of delta, or asking the author to split the PR. Change sizing guides the agent's review effort and is never author-facing review feedback.
 
 ---
 
@@ -373,7 +343,7 @@ When issues are found, structure the submission payload for `POST /repos/{owner}
 ```json
 {
   "commit_id": "<40_char_head_sha>",
-  "body": "### Code Review Summary\n\nFound 2 issues on modified lines across the PR.\n\n🤖 Generated by Agent PR Review",
+  "body": "### Code Review Summary\n\nFound 2 issues on modified lines in the reviewed files.\n\n🤖 Generated by Agent PR Review",
   "event": "COMMENT",
   "comments": [
     {
@@ -400,7 +370,7 @@ When all lenses pass with 0 verified issues (score >= 80):
 ```markdown
 ### Code Review Summary
 
-No issues found. Verified for correctness, security, architecture, performance, regressions, git history, and repository guideline compliance.
+No issues found in the reviewed files. Checked correctness, security, architecture, performance, regressions, git history, and repository guideline compliance.
 
 🤖 Generated by Agent PR Review
 ```
@@ -432,7 +402,7 @@ HEAD_SHA=$(gh pr view <pr_number_or_url> --json headRefOid -q .headRefOid)
 gh api repos/{owner}/{repo}/pulls/<pr_number>/reviews --input - << EOF
 {
   "commit_id": "${HEAD_SHA}",
-  "body": "### Code Review Summary\n\nFound <N> verified issues on modified lines.\n\n🤖 Generated by Agent PR Review",
+  "body": "### Code Review Summary\n\nFound <N> verified issues on modified lines in the reviewed files.\n\n🤖 Generated by Agent PR Review",
   "event": "COMMENT",
   "comments": [
     {
@@ -455,7 +425,7 @@ When no issues are found, submit a clean review directly:
 ```bash
 gh pr review <pr_number_or_url> --comment -b "### Code Review Summary
 
-No issues found. Verified for correctness, security, architecture, performance, regressions, git history, and repository guideline compliance.
+No issues found in the reviewed files. Checked correctness, security, architecture, performance, regressions, git history, and repository guideline compliance.
 
 🤖 Generated by Agent PR Review"
 ```
@@ -508,7 +478,7 @@ Before finalizing and submitting the review:
 - [ ] PR branch checked out directly in the working repository (`gh pr checkout`) without using git worktrees.
 - [ ] Context understood (PR intent, requirements, touched systems).
 - [ ] Diff size assessed (~100 / ~300 / ~1000 lines) and file size evaluated.
-- [ ] Per-file delta validated (>1,000 lines flagged, user prompted to review or skip, subagents informed of skipped files).
+- [ ] All changed files triaged autonomously, exclusions and reasons recorded, and analytical and verification subagents informed without prompting the user.
 - [ ] All 9 analytical lenses evaluated directly on the checked-out repository (excluding skipped files).
 - [ ] Confidence scoring applied to all findings (discarded all < 80).
 - [ ] Findings categorized by severity (`Critical:`, *(Required)*, `Consider:`, `Nit:`, `FYI`).
