@@ -1,70 +1,50 @@
 ---
 name: catch-up
-description: Trigger this if the user says 'catch up' or 'catch me up'.
+description: Trigger this if the user says 'catch up' or 'catch me up' on the current thread, branch, or worktree.
 ---
 
-# Catch Up
+# Catch up
 
-Get the user back into flow on an old thread with minimal cognitive load, or
-clear it out if the work is no longer needed.
+Give the user a 15-second briefing on this thread's branch or worktree so they can decide what to do next.
 
-A "catch up" request authorizes closing this thread's own PRs/issues, posting
-the teammate handoff comment, rebasing with `--force-with-lease`, cleaning up
-task-started resources, and settling on Drop. Never merge or close a teammate's
-PR. Use `leaving-pr-comments` for every GitHub comment.
+## 1. Gather state
 
-## 1. Check if the work is still needed
+Inspect live git, PR, and sibling-thread state across this worktree and branch:
 
-Fetch latest `origin` and verify against live GitHub and the current default
-branch:
+1. **Git and base branch:**
+   - Check the current branch, `worktreePath`, working-tree status, and unpushed commits.
+   - Resolve the true base branch from the open PR's `baseRefName`, thread context, or nearest upstream branch for stacked work.
+   - Run `git fetch origin` to check whether the base branch moved, merged into the default branch, or was force-pushed since divergence.
+   - Check base-branch changes since divergence for conceptual conflicts (changed APIs, invariants, moved or deleted paths, schema or generated-file drift). For design or research threads with no commits, check whether the cited files and assumptions still hold on the current default branch.
+2. **Pull request state:**
+   - Use T3's `pull_request_read` when available, falling back to `gh pr view` or `gh pr list`.
+   - Record the PR link, author, state (open, draft, merged, closed), live CI, mergeability, and unresolved review threads.
+   - Check if a teammate's merged or further-along open PR already solves the same problem.
+3. **All threads on this worktree or branch:**
+   - Use `t3_thread_list` (scoped to this project, `includeSubagents: false`) and `t3_thread_search` to find all threads sharing this `worktreePath`, `branch`, or linked PR, plus siblings in the same T3 thread group.
+   - Read relevant sibling threads with `t3_thread_read` to capture commits, rebases, fixes, reviews, and babysitting done across the whole worktree.
+   - Note live background activity attached to those threads: active PR watches, running subagents, scheduled tasks, local dev servers, or remote workstations.
 
-- Was our PR already merged or closed?
-- Does the problem still exist on the default branch (not fixed, removed, or
-  obsoleted by newer architecture)?
-- Is a core teammate already further along (merged fix or further-along open
-  PR)?
-- Is it still significant enough to deserve the user's attention?
+## 2. Recommend a direction
 
-Choose **DROP** only when the evidence is clear. Choose **CONTINUE** when the
-work is still needed or when dropping is a borderline call.
+Pick one recommendation grounded in the evidence:
 
-## 2A. DROP — close, notify, clean up, settle
+- **Continue:** Work is still needed and the current approach still fits.
+- **Salvage:** Part of the branch or PR is still needed, or base-branch changes require a smaller rewrite or subset.
+- **Superseded:** Another thread on this branch or PR is actively carrying the work forward.
+- **Drop:** Clear evidence the work is merged, already fixed on the default branch, or obsolete.
 
-1. **Close:** Close this thread's open PR(s) and obsolete issues we opened,
-   with a one-line reason. If closing in favor of a teammate's *open* PR, leave
-   the shared bug/feature issue open for their PR to close.
-2. **Notify:** If closed in favor of a teammate's open PR, comment on their PR
-   saying ours (link it) was closed in favor of theirs and asking them to let
-   the user know directly if theirs won't merge.
-3. **Clean up:** Stop task-started processes and resources (dev servers,
-   watchers, tunnels, preview processes, temp databases/branches) strictly by
-   recorded handle (task ID, PID after checking its command line, DB/branch
-   name) — never by port, process name, or pattern. Leave shared data,
-   unhandled items, and user-owned dirty worktree files untouched and note
-   them. In T3 Code, call `unwatch_pull_request` if watching.
-4. **Settle:** If every close and comment succeeded, call `t3_thread_organize`
-   with `settle` as your last tool call when in T3 Code, then post a brief
-   receipt. On any failure, report the blocker and leave the thread unsettled.
+Use **Drop** only when the evidence is clear. For borderline calls, recommend **Continue** or **Salvage** and state the tradeoff.
 
-## 2B. CONTINUE — modernize and ELI5
+## 3. Summarize in plain English
 
-1. **Modernize:**
-   - Check base-branch changes since divergence for conceptual conflicts
-     (changed APIs, invariants, or deleted/moved paths) — a clean rebase does
-     not prove the implementation still fits.
-   - If the goal still holds but the implementation no longer fits, stop before
-     pushing and note the smallest credible rewrite in the ELI5.
-   - Otherwise rebase onto the freshly fetched base (use a disposable worktree
-     if the active one has uncommitted user edits), verify intent with
-     `git range-diff`, run focused checks for the touched area, and push with
-     `--force-with-lease` against the pre-rebase head SHA.
-   - With no PR yet, rebase a clean local branch onto latest base and leave
-     dirty edits untouched.
-2. **ELI5:** Leave the thread unsettled and summarize in plain English so the
-   user can scan it in 15 seconds (no commit logs or diff play-by-play):
-   - **What this is:** one sentence on the problem and why it still matters.
-   - **Where it's at:** PR/issue link, what's built, rebase/rework status, and
-     live CI/review state.
-   - **What's left:** 1–3 bullets on actual blockers or remaining work.
-   - **Next step:** one concrete action or single decision, recommendation
-     first.
+Keep the reply scannable in 15 seconds and cite sibling threads with their verbatim T3 `link`:
+
+- **Verdict:** **Continue**, **Salvage**, **Superseded**, or **Drop**, with a one-sentence reason.
+- **What this is:** One sentence on the goal and whether it still matters against the live base branch.
+- **Where it's at:**
+  - Branch, resolved base branch, commit/push/dirty state, and PR link with author, CI, and review state.
+  - Rollup of actions across all threads sharing this worktree or branch (and any group siblings), with verbatim thread links.
+  - Base-branch drift or conceptual conflicts, plus any live watches, subagents, scheduled tasks, dev servers, or remote workstations.
+- **What's left:** 1 to 3 bullets on actual blockers, stale assumptions, or remaining work.
+- **Next step:** One concrete recommended action or decision, recommendation first, waiting for user confirmation.
