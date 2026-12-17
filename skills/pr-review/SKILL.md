@@ -1,12 +1,12 @@
 ---
 name: pr-review
-description: Conduct high-signal, multi-perspective code review for pull requests (including draft PRs) with deep architectural, correctness, security, readability, and performance analysis, parallel subagent dispatch, rigorous confidence scoring, and inline diff comments via GitHub review API. Always checks out the PR branch directly in the current repository without using git worktrees.
+description: Review GitHub pull requests, including drafts, with multiple analytical passes, confidence-scored inline findings, and follow-up reviews on comments and fixes until the reviewer approves. Checks out the PR branch directly in the current repository without using git worktrees.
 disable-model-invocation: true
 ---
 
 # Review PR & Code Quality
 
-Provide a high-signal, low-noise, multi-dimensional code review for a GitHub pull request (supporting both draft and ready-for-review PRs).
+Own the review from the first pass through approval. Review follow-up comments and fixes, submit approval once the current revision meets the review standard, then stop watching and settle the thread.
 
 The review leverages direct branch checkout in the repository (without using git worktrees), parallel analytical perspectives followed by independent verification and confidence scoring, filtering out pedantic nitpicks and false positives, and submitting verified actionable findings as **inline comments directly on the code diff** via GitHub's Review API.
 
@@ -25,7 +25,7 @@ The review leverages direct branch checkout in the repository (without using git
 
 - **Branch Checkout Requirement**: Always check out the PR branch directly in the current repository before performing the review (`gh pr checkout <pr_number_or_url>`).
 - **Strict No-Worktrees Policy**: Never create or use `git worktree` (e.g., `git worktree add`). All file inspection, code analysis, git history checks, repository instruction discovery, and local test executions must run directly on the checked-out branch in the active workspace repository.
-- **CLI Tooling**: Use `gh` commands for all GitHub interactions (`gh pr checkout`, `gh pr view`, `gh pr diff`, `gh pr review`, `gh api`, `gh pr list`, `gh issue list`).
+- **GitHub Tooling**: Prefer the harness's PR operations for inspection, review submission, and monitoring where available. Use `gh` for direct checkout and as a fallback for unsupported operations. The CLI examples below show the GitHub fallback.
 - **Git Inspection**: Use local `git` commands for deep history and invariant analysis (`git log -S`, `git blame -L`, `git log -p -n 5 <file>`).
 
 ---
@@ -112,16 +112,18 @@ Understanding change sizing is critical for directing review depth and budget:
 
 ### 1. Pre-Flight Eligibility Check
 
-Inspect the pull request to determine if review should proceed.
+Inspect the pull request and read the conversation as described in Step 9 before deciding whether to start or resume a review.
 
 ```bash
-gh pr view <pr_number_or_url> --json number,title,state,isDraft,author,headRefOid,comments,reviews
+gh pr view <pr_number_or_url> --json url,number,title,state,isDraft,author,baseRefOid,headRefOid,comments,reviews
 ```
 
 **Do not proceed if:**
 - The PR is closed or merged.
 - The PR does not need a review (e.g., trivial automated bot PR, auto-generated dependency bump without manual intervention requested).
-- The PR already has an up-to-date review from you on the current `headRefOid`.
+- Your effective published verdict is approval for the current `headRefOid` and a fresh conversation read confirms there is no new feedback that warrants re-review. Go directly to the completion step in Step 9.
+
+A prior comment or changes-requested review on the same head is context for Step 9. Use the recorded review state to decide whether to scan, post a new verdict, or wait for follow-up.
 
 *(Note: Draft PRs (`isDraft: true`) are explicitly supported to provide early feedback on architecture, correctness, and implementation approach before marking ready for review.)*
 
@@ -135,6 +137,7 @@ gh pr checkout <pr_number_or_url>
 
 - **Strict No-Worktrees Policy:** Do **NOT** use `git worktree`, `git worktree add`, or create isolated worktree folders. All file reads, symbol lookups, git commands, and local tests must execute directly in the current workspace repository on the checked-out branch.
 - **Clean Working Tree:** Ensure any uncommitted local modifications are resolved before checking out so `gh pr checkout` succeeds cleanly without overwriting unstaged work.
+- **Reviewed Revision:** Verify `git rev-parse HEAD` matches the PR head captured for this pass before inspecting files or dispatching reviewers. After a force-push, fetch the PR head and check out the exact new commit directly in the clean workspace if the local PR branch cannot fast-forward.
 - **Fallback Checkout:** If `gh pr checkout` is not supported in the current environment, fetch and check out the branch directly:
   ```bash
   git fetch origin pull/<pr_number>/head:<branch_name> && git checkout <branch_name>
@@ -342,9 +345,9 @@ When issues are found, structure the submission payload for `POST /repos/{owner}
 
 ```json
 {
-  "commit_id": "<40_char_head_sha>",
+  "commit_id": "<reviewed_head_sha>",
   "body": "### Code Review Summary\n\nFound 2 issues on modified lines in the reviewed files.\n\n🤖 Generated by Agent PR Review",
-  "event": "COMMENT",
+  "event": "REQUEST_CHANGES",
   "comments": [
     {
       "path": "src/services/payment.ts",
@@ -380,68 +383,47 @@ No issues found in the reviewed files. Checked correctness, security, architectu
 ## Post-Flight Check & Submitting Review
 
 ### 7. Post-Flight Eligibility Recheck
-Before submitting, re-verify that the PR remains open (or draft) and has not been concurrently merged or closed:
+Before submitting, confirm the PR is still open and re-read its draft status, base and head SHAs, and feedback received since the pass began. If the reviewed revision changed or new feedback could affect the verdict, return to Step 9 and review the update before posting. Tie the submission to the SHA actually reviewed.
 
 ```bash
-gh pr view <pr_number_or_url> --json state,isDraft,headRefOid
+gh pr view <pr_number_or_url> --json state,isDraft,baseRefOid,headRefOid,comments,reviews
 ```
 
 ### 8. Submit GitHub PR Review with Inline Comments
 
-Submit the review payload containing the top-level summary and all inline comments in a single atomic review call.
+Submit the summary and any new inline findings in one review. The lead reviewer owns the verdict after the analytical and verification passes.
 
-#### Option A: Submit Review with Inline Comments via `gh api`
+- **Approve** an open, ready PR once the reviewed code meets the approval standard and all blocking feedback has been evaluated and addressed. Optional findings may accompany approval. Approval by another reviewer is context for your decision.
+- **Request changes** on a ready PR with verified blockers. Use a comment review for draft feedback. When waiting on a fix or for a draft to become ready, ask the author in the review to reply when it is ready for another pass.
+- **Use a comment review** for a clean draft, then wait for it to become ready. Reuse the review evidence on the same revision and check the latest feedback before approving.
 
-Extract the static 40-character `headRefOid` and submit the review with inline comments:
+With T3 Code, use `pull_request_review` and pass the reviewed SHA as `expectedHeadSha` for approval. With `gh`, submit the template above using `gh api repos/<owner>/<repo>/pulls/<pr_number>/reviews --input <payload_file>`. Set `commit_id` to the reviewed SHA and `event` to `APPROVE`, `REQUEST_CHANGES`, or `COMMENT` as appropriate. Omit `comments` for a clean review.
 
-```bash
-# 1. Resolve PR number, repo, and head commit SHA
-HEAD_SHA=$(gh pr view <pr_number_or_url> --json headRefOid -q .headRefOid)
-
-# 2. Submit review with inline comments
-gh api repos/{owner}/{repo}/pulls/<pr_number>/reviews --input - << EOF
-{
-  "commit_id": "${HEAD_SHA}",
-  "body": "### Code Review Summary\n\nFound <N> verified issues on modified lines in the reviewed files.\n\n🤖 Generated by Agent PR Review",
-  "event": "COMMENT",
-  "comments": [
-    {
-      "path": "<relative_file_path>",
-      "line": <diff_line_number>,
-      "side": "RIGHT",
-      "body": "<formatted_inline_comment_body>"
-    }
-  ]
-}
-EOF
-```
-
-*(Note: Use `event: "COMMENT"` for standard review or draft PRs. If the PR is ready for review and non-draft, `event: "REQUEST_CHANGES"` may be used when blocking/Critical issues are identified, or `event: "APPROVE"` when no blocking issues exist.)*
-
-#### Option B: Submitting Review When No Issues Found
-
-When no issues are found, submit a clean review directly:
-
-```bash
-gh pr review <pr_number_or_url> --comment -b "### Code Review Summary
-
-No issues found in the reviewed files. Checked correctness, security, architecture, performance, regressions, git history, and repository guideline compliance.
-
-🤖 Generated by Agent PR Review"
-```
-
-#### Option C: Posting Single Inline Comment (Standalone)
+#### Standalone Inline Comment
 
 If adding a single standalone inline comment outside a batch review:
 
 ```bash
 gh api repos/{owner}/{repo}/pulls/<pr_number>/comments \
   -f body="<inline_comment_body>" \
-  -f commit_id="${HEAD_SHA}" \
+  -f commit_id="<reviewed_head_sha>" \
   -f path="<relative_file_path>" \
   -F line=<diff_line_number> \
   -f side="RIGHT"
 ```
+
+### 9. Watch, Re-review, and Settle
+
+1. **Read the conversation on the first pass and on every wake.** Read fresh PR state, base and head SHAs, draft status, published reviews, top-level comments, inline replies, and open and resolved review threads. Page through relevant results and ignore unpublished reviews. In T3 Code, request `comments` and `threads` from `pull_request_read` with `includeResolved: true`. Use `gh pr view` and the GitHub API for details the harness omits, including paginated reviews and GraphQL `reviewThreads`. Keep the PR URL, reviewed revision, outstanding blockers, and last processed conversation activity in the thread so the next turn can resume.
+2. **Reassess on meaningful changes.** New commits, relevant new or edited comments or reviews, thread resolutions or reopenings, and a draft becoming ready can warrant another pass. Recheck out the current head as needed using Step 2. Check earlier blockers against the current code and the author's replies. Verify that a blocker is addressed before dropping it, even if its thread is resolved or outdated. Use Steps 3–6 to review the delta and scan affected callers, tests, and invariants for regressions. Scan the full PR again when a rebase or broad change invalidates earlier conclusions. Use fresh reviewers where the subagent workflow applies.
+3. **Post when the verdict changes, the current revision earns approval, or there is new actionable feedback.** Return to Steps 7–8 when the review is ready to submit. Continue tracking existing blockers using their original threads. Wait on unchanged snapshots, checks-only wakes with no impact on the review, and your own previously processed reviews. If a submission result is uncertain, read the published reviews before retrying.
+4. **Wait while approval is pending.** After handling existing feedback, register the watch with the canonical PR URL. In T3 Code call `watch_pull_request` with `until: "merged"` for each newly watched PR so monitoring stays active past completed checks, then end the turn. Resume at Step 9 on a wake and retain existing watches. Rely on native wakes and ask for a reply when a fix is pushed or a draft is ready, since pushes and thread resolution alone may not wake the thread.
+   - In other harnesses, use native monitoring where available. Otherwise, take fresh `gh` snapshots at a reasonable cadence while the session can stay attached and the harness permits polling. Report if monitoring is unavailable.
+5. **Finish after verified approval.** Refresh the PR and conversation. Confirm the reviewed head is still current, your published `APPROVED` review applies to it, and no new feedback requires another pass. Once verified, stop watching that PR with `unwatch_pull_request` or the harness equivalent. After all requested PRs are approved and their watches are stopped, settle the current thread with `t3_thread_organize` and `action: "settle"` in T3 Code, or the harness equivalent if supported, then report the approvals.
+   - Track each PR independently. Review one checkout at a time in a shared repository and stop each watch as its PR is approved.
+   - On cancellation, PR closure, merge, or a blocker requiring user action, stop the corresponding watch and report its actual outcome. If GitHub rejects approval because the authenticated account authored the PR, report that a different reviewer is needed.
+
+Keep follow-up on the reviewer side. Authoring fixes, pushing changes, or merging requires separate authorization.
 
 ---
 
@@ -485,4 +467,4 @@ Before finalizing and submitting the review:
 - [ ] Line-specific findings formatted as inline comments with exact `path`, `line` (or `start_line`..`line`), and `side: "RIGHT"`.
 - [ ] Concrete replacement code formatted with GitHub ` ```suggestion ` blocks where applicable.
 - [ ] Structural remedies proposed for design and architectural issues.
-- [ ] PR state and `headRefOid` rechecked before submitting review payload via `gh api` or `gh pr review`.
+- [ ] PR state, reviewed revision, and new feedback rechecked before submitting the verdict.
