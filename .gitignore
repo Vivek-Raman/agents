@@ -3,3 +3,8 @@
 # Python bytecode and caches
 __pycache__/
 *.py[cod]
+
+# Local-only skills
+skills/mra-ws/
+
+skills/.system/
